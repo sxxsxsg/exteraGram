@@ -26,6 +26,60 @@
 
 Releases are published in [@exteraReleases](https://t.me/exteraReleases).
 
+## This fork
+
+[`sxxsxsg/exteraGram`](https://github.com/sxxsxsg/exteraGram) carries two additions on top of the
+upstream sources and publishes them as a ready-to-install APK:
+
+| Feature | What it does |
+|---------|--------------|
+| Inline translation | Translating a message renders the translation inside the message bubble instead of opening a separate view, and offers a **Show original** item to switch back to the source text. |
+| Repeat without attribution | Re-sends a message or a whole album as your own, without the "forwarded from" header. Available from the message context menu. |
+
+Both new strings ship in English and Chinese (`values-zh-rCN`).
+
+### Download
+
+The latest build lives on the [releases page](https://github.com/sxxsxsg/exteraGram/releases/tag/v13.2.2-full-universal):
+
+**[exteraGram-full-universal-20261206.apk](https://github.com/sxxsxsg/exteraGram/releases/download/v13.2.2-full-universal/exteraGram-full-universal-20261206.apk)**
+
+| Field | Value |
+|-------|-------|
+| `applicationId` | `com.exteragram.messenger.mine` |
+| `versionName` | `13.2.2` |
+| `versionCode` | `73049` |
+| Flavor | `full` — Python runtime, plugins, hooking |
+| ABIs | `arm64-v8a`, `armeabi-v7a` |
+
+### Installing next to the official app
+
+This build deliberately uses `com.exteragram.messenger.mine` rather than
+`com.exteragram.messenger`, so Android treats it as a separate application. It **installs alongside**
+the official exteraGram instead of replacing, upgrading or uninstalling it, and the two installs keep
+independent sign-in, settings and local data.
+
+Two things follow from that choice:
+
+- It cannot be installed as an update to the official app, and the official app cannot be updated on
+  top of this one. Update them separately.
+- Firebase-backed services may be limited. The `google-services.json` client entry added for the
+  alternate package name reuses the upstream Firebase app id, which is not registered for `.mine` in
+  the Firebase console. Message delivery runs over Telegram's own connection, but FCM push,
+  Crashlytics reporting and remote config may behave differently.
+
+Builds are signed with a debug keystore, so treat the APK as a personal build rather than a
+distributable release.
+
+### Rebuilding it
+
+[`.github/workflows/build-full-arm64.yml`](.github/workflows/build-full-arm64.yml) produces the APK. It
+runs `:TMessagesProj:assembleFullAfatDebug` against the `feature/inline-translation-repeat` branch,
+writes `API_KEYS` from repository secrets, aligns `google-services.json` with the requested
+application id, and checks the resulting `versionCode`, both ABIs and the signature before uploading
+the artifact. Start it from the **Actions** tab; the `application_id` input is what selects the
+package name.
+
 ## Editions
 
 | Flavor | What is inside                                              | ABIs                                  |
