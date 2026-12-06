@@ -116,6 +116,53 @@ jobs:
             echo "applicationId overridden to ${APPLICATION_ID}"
           fi
 
+      - name: Align google-services.json with the application id
+        env:
+          APPLICATION_ID: ${{ inputs.application_id }}
+        run: |
+          set -euo pipefail
+          if [ -z "${APPLICATION_ID:-}" ]; then
+            echo "No application id override; google-services.json is used as committed."
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json, os, sys
+
+          path = "TMessagesProj/google-services.json"
+          target = os.environ["APPLICATION_ID"].strip()
+
+          with open(path, "r", encoding="utf-8") as fh:
+              data = json.load(fh)
+
+          clients = data.get("client", [])
+          names = [
+              c.get("client_info", {}).get("android_client_info", {}).get("package_name")
+              for c in clients
+          ]
+          if target in names:
+              print("google-services.json already declares " + target)
+              sys.exit(0)
+          if not clients:
+              print("google-services.json has no client entries", file=sys.stderr)
+              sys.exit(1)
+
+          clone = json.loads(json.dumps(clients[0]))
+          clone["client_info"]["android_client_info"]["package_name"] = target
+          for entry in clone.get("oauth_client", []):
+              info = entry.get("android_info")
+              if isinstance(info, dict):
+                  info["package_name"] = target
+          clients.append(clone)
+          data["client"] = clients
+
+          with open(path, "w", encoding="utf-8") as fh:
+              json.dump(data, fh, indent=2)
+              fh.write("\n")
+
+          print("Added a google-services client entry for " + target)
+          PY
+          python3 -c "import json;d=json.load(open('TMessagesProj/google-services.json'));print([c['client_info']['android_client_info']['package_name'] for c in d['client']])"
+
       - name: Build full universal ARM APK
         run: ./gradlew --no-daemon --console=plain --max-workers=2 :TMessagesProj:assembleFullAfatDebug
 
