@@ -1,0 +1,302 @@
+name: Sync upstream, build and release
+
+# Merges exteraSquad/exteraGram into this branch, rebuilds the full universal APK
+# and publishes it as a release. Runs nightly and on demand.
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      build_even_without_upstream_changes:
+        description: "Build and release even when upstream brought nothing new"
+        type: boolean
+        default: false
+      application_id:
+        description: "Package name for the build"
+        required: false
+        default: "com.exteragram.messenger.mine"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: sync-and-release
+  cancel-in-progress: false
+
+env:
+  TELEGRAM_APP_ID: "12935793"
+  TELEGRAM_APP_HASH: "a2926e8cbd01ded5bed25b48cf622927"
+  SYNC_BRANCH: feature/inline-translation-repeat
+  UPSTREAM_REPO: https://github.com/exteraSquad/exteraGram.git
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    outputs:
+      changed: ${{ steps.merge.outputs.changed }}
+    steps:
+      - name: Checkout the sync branch with full history
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SYNC_BRANCH }}
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Merge upstream
+        id: merge
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream "$UPSTREAM_REPO"
+          git fetch --no-tags upstream main
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "Upstream is already contained in $SYNC_BRANCH"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "Upstream commits we do not have: $(git rev-list --count HEAD..upstream/main)"
+          if git merge --no-edit upstream/main; then
+            echo "Merged cleanly."
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Merging upstream/main produced conflicts. Nothing was pushed; resolve them by hand."
+            git diff --name-only --diff-filter=U || true
+            git merge --abort || true
+            exit 1
+          fi
+          git push origin "HEAD:$SYNC_BRANCH"
+          echo "Pushed $(git rev-parse --short HEAD)"
+
+  build:
+    needs: sync
+    if: needs.sync.outputs.changed == 'true' || inputs.build_even_without_upstream_changes
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    steps:
+      - name: Checkout the sync branch
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SYNC_BRANCH }}
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Prepare Android SDK
+        run: |
+          set -euo pipefail
+          SDK_ROOT="${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}"
+          echo "ANDROID_SDK_ROOT=$SDK_ROOT" >> "$GITHUB_ENV"
+          echo "ANDROID_HOME=$SDK_ROOT" >> "$GITHUB_ENV"
+          SDKM=""
+          for candidate in "$SDK_ROOT/cmdline-tools/latest/bin/sdkmanager" $SDK_ROOT/cmdline-tools/*/bin/sdkmanager "$(command -v sdkmanager 2>/dev/null || true)"; do
+            if [ -x "$candidate" ]; then SDKM="$candidate"; break; fi
+          done
+          if [ -z "$SDKM" ]; then echo "sdkmanager not found under $SDK_ROOT" >&2; exit 1; fi
+          echo "Using $SDKM"
+          yes | "$SDKM" --licenses > /dev/null 2>&1 || true
+          installed=""
+          for pkg in "platforms;android-37.0" "platforms;android-37"; do
+            if "$SDKM" "$pkg" > /dev/null 2>&1; then installed="$pkg"; break; fi
+          done
+          if [ -z "$installed" ]; then echo "Could not install an API 37 platform" >&2; exit 1; fi
+          echo "Installed $installed"
+          "$SDKM" "build-tools;36.0.0" "ndk;29.0.14206865" "cmake;3.22.1" > /dev/null
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Compute a version code that always increases
+        id: version
+        run: |
+          set -euo pipefail
+          UPSTREAM_BASE=$(sed -nE "s/^APP_VERSION_CODE=([0-9]+).*/\1/p" gradle.properties)
+          VERSION_NAME=$(sed -nE "s/^APP_VERSION_NAME=([^ ]+).*/\1/p" gradle.properties)
+          LAST=0
+          if [ -f .github/last-version-code ]; then LAST=$(tr -dc "0-9" < .github/last-version-code); fi
+          LAST=${LAST:-0}
+          BASE="$UPSTREAM_BASE"
+          while [ $((BASE * 10 + 9)) -le "$LAST" ]; do BASE=$((BASE + 1)); done
+          CODE=$((BASE * 10 + 9))
+          echo "upstream base=$UPSTREAM_BASE name=$VERSION_NAME previous release=$LAST"
+          echo "using base=$BASE versionCode=$CODE"
+          echo "base=$BASE" >> "$GITHUB_OUTPUT"
+          echo "code=$CODE" >> "$GITHUB_OUTPUT"
+          echo "name=$VERSION_NAME" >> "$GITHUB_OUTPUT"
+
+      - name: Write local configuration
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          VERSION_CODE_BASE: ${{ steps.version.outputs.base }}
+          APPLICATION_ID: ${{ inputs.application_id }}
+        run: |
+          set -euo pipefail
+          missing=""
+          for name in KEYSTORE_BASE64 KEY_ALIAS KEY_PASSWORD STORE_PASSWORD; do
+            if [ -z "${!name:-}" ]; then missing="$missing $name"; fi
+          done
+          if [ -n "$missing" ]; then echo "Missing repository secrets:$missing" >&2; exit 1; fi
+          mkdir -p TMessagesProj/config
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > TMessagesProj/config/exteraGram.jks
+          {
+            echo "APP_ID = ${TELEGRAM_APP_ID}"
+            echo "APP_HASH = \"${TELEGRAM_APP_HASH}\""
+            echo "MAPS_V2_API ="
+            echo ""
+            echo "SIGNING_KEY_PASSWORD = ${KEY_PASSWORD}"
+            echo "SIGNING_KEY_ALIAS = ${KEY_ALIAS}"
+            echo "SIGNING_KEY_STORE_PASSWORD = ${STORE_PASSWORD}"
+          } > API_KEYS
+          echo "sdk.dir=${ANDROID_SDK_ROOT}" > local.properties
+          sed -i "s/^APP_VERSION_CODE=.*/APP_VERSION_CODE=${VERSION_CODE_BASE}/" gradle.properties
+          grep -q "^APP_VERSION_CODE=${VERSION_CODE_BASE}$" gradle.properties
+          if [ -n "${APPLICATION_ID:-}" ]; then
+            sed -i "s/^APP_PACKAGE=.*/APP_PACKAGE=${APPLICATION_ID}/" gradle.properties
+            grep -q "^APP_PACKAGE=${APPLICATION_ID}$" gradle.properties
+            echo "applicationId set to ${APPLICATION_ID}"
+          fi
+
+      - name: Align google-services.json with the application id
+        env:
+          APPLICATION_ID: ${{ inputs.application_id }}
+        run: |
+          set -euo pipefail
+          if [ -z "${APPLICATION_ID:-}" ]; then echo "No override; keeping google-services.json as committed."; exit 0; fi
+          python3 - <<'PY'
+          import json, os, sys
+          path = "TMessagesProj/google-services.json"
+          target = os.environ["APPLICATION_ID"].strip()
+          with open(path, "r", encoding="utf-8") as fh:
+              data = json.load(fh)
+          clients = data.get("client", [])
+          names = [c.get("client_info", {}).get("android_client_info", {}).get("package_name") for c in clients]
+          if target in names:
+              print("already declares " + target)
+              sys.exit(0)
+          if not clients:
+              print("no client entries", file=sys.stderr)
+              sys.exit(1)
+          clone = json.loads(json.dumps(clients[0]))
+          clone["client_info"]["android_client_info"]["package_name"] = target
+          for entry in clone.get("oauth_client", []):
+              info = entry.get("android_info")
+              if isinstance(info, dict):
+                  info["package_name"] = target
+          clients.append(clone)
+          data["client"] = clients
+          with open(path, "w", encoding="utf-8") as fh:
+              json.dump(data, fh, indent=2)
+              fh.write("\n")
+          print("added client entry for " + target)
+          PY
+
+      - name: Build full universal ARM APK
+        run: ./gradlew --no-daemon --console=plain --max-workers=2 :TMessagesProj:assembleFullAfatDebug
+
+      - name: Verify and stage the APK
+        id: apk
+        run: |
+          set -euo pipefail
+          APK=$(find TMessagesProj/build/outputs/apk -name "*.apk" -type f | head -1)
+          if [ -z "$APK" ]; then echo "No APK produced." >&2; exit 1; fi
+          AAPT="$ANDROID_SDK_ROOT/build-tools/36.0.0/aapt2"
+          ACTUAL=$("$AAPT" dump badging "$APK" | sed -nE "s/.*versionCode='([0-9]+)'.*/\1/p" | head -1)
+          PACKAGE=$("$AAPT" dump badging "$APK" | sed -nE "s/^package: name='([^']+)'.*/\1/p" | head -1)
+          echo "package=$PACKAGE versionCode=$ACTUAL"
+          if [ "$ACTUAL" != "${{ steps.version.outputs.code }}" ]; then
+            echo "versionCode $ACTUAL does not match the computed ${{ steps.version.outputs.code }}" >&2
+            exit 1
+          fi
+          for abi in armeabi-v7a arm64-v8a; do
+            if ! "$AAPT" dump badging "$APK" | grep -q "$abi"; then echo "Missing ABI $abi" >&2; exit 1; fi
+          done
+          java -jar "$ANDROID_SDK_ROOT/build-tools/36.0.0/lib/apksigner.jar" verify --print-certs "$APK"
+          STAGE="out/exteraGram-full-universal-${{ steps.version.outputs.code }}.apk"
+          mkdir -p out
+          cp "$APK" "$STAGE"
+          sha256sum "$STAGE" | tee out/SHA256SUMS.txt
+          echo "apk=$STAGE" >> "$GITHUB_OUTPUT"
+          echo "package=$PACKAGE" >> "$GITHUB_OUTPUT"
+
+      - name: Remember the version code that was released
+        run: |
+          set -euo pipefail
+          mkdir -p .github
+          echo "${{ steps.version.outputs.code }}" > .github/last-version-code
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add .github/last-version-code
+          if git diff --cached --quiet; then
+            echo "Version marker unchanged."
+          else
+            git commit -m "chore: record released versionCode ${{ steps.version.outputs.code }}"
+            git push origin "HEAD:${{ env.SYNC_BRANCH }}"
+          fi
+
+      - name: Read the previous release notes
+        id: prev
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          PREV=$(gh release list --repo "${{ github.repository }}" --limit 1 --json tagName --jq ".[0].tagName // empty")
+          echo "previous=$PREV"
+          echo "tag=$PREV" >> "$GITHUB_OUTPUT"
+          if [ -n "$PREV" ]; then
+            gh release view "$PREV" --repo "${{ github.repository }}" --json body --jq .body > out/previous-notes.md || true
+          fi
+
+      - name: Compose release notes
+        run: |
+          set -euo pipefail
+          UPSTREAM_SHA=$(git rev-parse --short upstream/main)
+          DIGEST=$(cut -d" " -f1 out/SHA256SUMS.txt)
+          {
+            echo "Full edition, universal ABI."
+            echo ""
+            echo "| field | value |"
+            echo "| --- | --- |"
+            printf "| applicationId | %s |\n" "${{ steps.apk.outputs.package }}"
+            printf "| versionName | %s |\n" "${{ steps.version.outputs.name }}"
+            printf "| versionCode | %s |\n" "${{ steps.version.outputs.code }}"
+            printf "| upstream commit | %s |\n" "$UPSTREAM_SHA"
+            echo ""
+            echo "## Features carried by this fork"
+            echo ""
+            echo "- Inline translation inside the message bubble, with Show original."
+            echo "- Repeat without attribution."
+            echo ""
+            echo "## Installing next to the official app"
+            echo ""
+            printf "The package name is %s, so it installs alongside the official exteraGram.\n" "${{ steps.apk.outputs.package }}"
+            echo "Signed with a debug keystore. Firebase-backed services may be limited under this package name."
+            echo ""
+            printf "SHA-256: %s\n" "$DIGEST"
+          } > out/notes.md
+          cat out/notes.md
+
+      - name: Publish the release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          TAG="build-${{ steps.version.outputs.code }}"
+          gh release create "$TAG" \
+            --repo "${{ github.repository }}" \
+            --target "${{ env.SYNC_BRANCH }}" \
+            --title "exteraGram ${{ steps.version.outputs.name }} full universal (${{ steps.version.outputs.code }})" \
+            --notes-file out/notes.md \
+            "${{ steps.apk.outputs.apk }}"
+          echo "Published $TAG"
